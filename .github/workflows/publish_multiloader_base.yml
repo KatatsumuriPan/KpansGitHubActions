@@ -1,248 +1,77 @@
-# Publishes built jars to distribution platforms
-name: Publish
+name: Publish (MultiLoader)
 
 on:
   workflow_call:
     inputs:
       mod_platform:
-        description: 'Mod platform'
+        description: Distribution platforms to publish to, joined with and.
         type: string
         default: 'CurseForge and Modrinth and Github'
       commitish:
+        description: Git commit SHA, branch, or tag to build. Empty uses the workflow run commit on the selected branch.
         type: string
-        description: 'Commit id'
         default: ''
+      java-versions:
+        description: JDK versions to install, one per line. The last version runs Gradle.
+        type: string
+        default: |
+          8
+          17
+      distribution:
+        description: JDK distribution supported by actions/setup-java.
+        type: string
+        default: zulu
+      runtime-java:
+        description: Java compatibility metadata for the published mod (not the build JVM)
+        type: string
+        default: ''
+      jar-pattern:
+        description: Python fnmatch basename glob for the primary JAR; exactly one match per loader is required. Explicit patterns may select shaded production JARs.
+        type: string
+        default: '*.jar'
+      dry-run:
+        description: Build and validate without publishing
+        type: boolean
+        default: false
+      allow-existing-tag:
+        description: Allow a GitHub tag that already points to the built commit
+        type: boolean
+        default: false
       mod_loader_fabric:
-        description: 'Release Fabric'
+        description: Whether to build and publish the Fabric module (true or false).
         type: string
         default: 'true'
       mod_loader_forge:
-        description: 'Release Forge'
+        description: Whether to build and publish the Forge module (true or false).
         type: string
         default: 'true'
     secrets:
       PAT_GITHUB:
-        description: 'Github API key'
+        description: Optional GitHub token for release publication. Defaults to the workflow token.
         required: false
       CURSEFORGE_TOKEN:
-        description: 'CurseForge API key'
+        description: API token required when publishing to CurseForge.
         required: false
       MODRINTH_TOKEN:
-        description: 'Modrinth API key'
+        description: API token required when publishing to Modrinth.
         required: false
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    env:
-      ENV_FILE_NAME: publish_env.yml
-      BRANCH_NAME: "${{ github.ref_name }}"
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # これが無いと正しくタグの存在を判定できない模様
-          token: ${{ secrets.PAT_GITHUB }}
-
-      - name: 環境変数の読み込み
-        run: |
-          echo NAME=$(yq '.NAME' ${{ env.ENV_FILE_NAME }}) >> $GITHUB_ENV
-          echo CURSEFORGE_ID=$(yq '.CURSEFORGE_ID' ${{ env.ENV_FILE_NAME }}) >> $GITHUB_ENV
-          echo MODRINTH_ID=$(yq '.MODRINTH_ID' ${{ env.ENV_FILE_NAME }}) >> $GITHUB_ENV
-          {
-            echo 'CURSEFORGE_DEPENDENCIES<<EOF'
-            echo $(yq '.CURSEFORGE_DEPENDENCIES' ${{ env.ENV_FILE_NAME }}) | tr " " "\n"
-            echo EOF
-          } >> $GITHUB_ENV
-          {
-            echo 'MODRINTH_DEPENDENCIES<<EOF'
-            echo $(yq '.MODRINTH_DEPENDENCIES' ${{ env.ENV_FILE_NAME }}) | tr " " "\n"
-            echo EOF
-          } >> $GITHUB_ENV
-
-      - name: 環境変数の動的構築
-        run: |
-          echo "MC_VERSION=${{ env.BRANCH_NAME }}" | sed "s/\/.*//" >> $GITHUB_ENV
-          cat "CHANGELOG.md" | tr -d '\r\n' | sed -r "s/[^-]*-[^-]*-([^]]*).*/RELEASE_VERSION=\1\n/"  >> $GITHUB_ENV
-          if [ -z "${{ github.event.inputs.commitish }}" ]; then
-            echo "COMMITISH=${{ env.BRANCH_NAME }}" >> $GITHUB_ENV
-          else
-            echo "COMMITISH=${{ github.event.inputs.commitish }}" >> $GITHUB_ENV
-          fi
-
-      - name: 環境変数の動的構築2
-        run: |
-          echo "TAG_NAME=${{ env.BRANCH_NAME }}-${{ env.RELEASE_VERSION }}" | sed "s/\//-/" >> $GITHUB_ENV
-
-      - name: CHANGELOGの中身（先頭のみ）取得
-        id: changelog
-        run: |
-          {
-            echo 'CHANGELOG<<EOF'
-            echo "## What's Changed"
-            cat "CHANGELOG.md" | tr -d '\r\n' | awk 'BEGIN{FS="###"}{printf $2}' | sed -r -e "s/ \[[^)]*\) - ....-..-..//" -e "s/\.- /.\n- /g"
-            echo -e "\nEOF"
-          } >> $GITHUB_OUTPUT
-
-      - name: Check properties
-        run: |
-          echo "NAME" "${{ env.NAME }}"
-          echo "MC_VERSION" "${{ env.MC_VERSION }}"
-          echo "MOD_LOADER_FABRIC" "${{ github.event.inputs.mod_loader_fabric }}"
-          echo "MOD_LOADER_FORGE" "${{ github.event.inputs.mod_loader_forge }}"
-          echo "RELEASE_VERSION" "${{ env.RELEASE_VERSION }}"
-          echo "TAG_NAME" "${{ env.TAG_NAME }}"
-          echo "COMMITISH" "${{ env.COMMITISH }}"
-          echo "CHANGELOG" "${{ steps.changelog.outputs.CHANGELOG }}"
-          echo "CURSEFORGE_ID" "${{ env.CURSEFORGE_ID }}"
-          echo "CURSEFORGE_DEPENDENCIES" "${{ env.CURSEFORGE_DEPENDENCIES }}"
-          echo "MODRINTH_ID" "${{ env.MODRINTH_ID }}"
-          echo "MODRINTH_DEPENDENCIES" "${{ env.MODRINTH_DEPENDENCIES }}"
-          if [[ "${{ env.MC_VERSION }}" != *"."* ]]; then
-            echo 'Invalid MC version "${{ env.MC_VERSION }}", aborting workflow.'
-            exit 1
-          fi
-          if [ "${{ github.event.inputs.mod_loader_fabric }}" != 'true' ] && [ "${{ github.event.inputs.mod_loader_forge }}" != 'true' ]; then
-            echo 'No selected mod loader, aborting workflow.'
-            exit 1
-          fi
-          if [ -z "${{ env.RELEASE_VERSION }}" ]; then
-            echo 'Invalid release version "${{ env.RELEASE_VERSION }}", aborting workflow.'
-            exit 1
-          fi
-
-      - name: Check CurseForge API tokens
-        if: ${{ contains(github.event.inputs.mod_platform, 'CurseForge') }}
-        run: |
-          if [ -z "${{ secrets.CURSEFORGE_TOKEN }}" ]; then
-            echo "CURSEFORGE_TOKEN is not set, aborting workflow."
-            exit 1
-          fi
-
-      - name: Check Modrinth API tokens
-        if: ${{ contains(github.event.inputs.mod_platform, 'Modrinth') }}
-        run: |
-          if [ -z "${{ secrets.MODRINTH_TOKEN }}" ]; then
-            echo "MODRINTH_TOKEN is not set, aborting workflow."
-            exit 1
-          fi
-
-      - name: Check if tag already exists
-        if: ${{ contains(github.event.inputs.mod_platform, 'Github') }}
-        run: |
-          
-          if git rev-parse --verify --quiet "${{ env.TAG_NAME }}" && [[ "${{ env.TAG_NAME }}" != "${{ env.COMMITISH }}" ]] ; then
-            echo "Tag ${{ env.TAG_NAME }} already exists, aborting workflow."
-            exit 1
-          fi
-
-      - name: Setup Build
-        uses: KatatsumuriPan/KpansGitHubActions/.github/actions/build_setup@main
-
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
-
-      - name: Build Fabric Project
-        if: ${{ github.event.inputs.mod_loader_fabric == 'true' }}
-        run: ./gradlew --scan --build-cache --info --stacktrace fabric:build
-
-      - name: Build Forge Project
-        if: ${{ github.event.inputs.mod_loader_forge == 'true' }}
-        run: ./gradlew --scan --build-cache --info --stacktrace forge:build
-
-
-      - name: Publish to Github
-        uses: Kir-Antipov/mc-publish@v3.3
-        if: ${{ contains(github.event.inputs.mod_platform, 'Github') }}
-        with:
-          github-tag: "${{ env.TAG_NAME }}"
-          github-generate-changelog: false
-          github-commitish: "${{ env.COMMITISH }}"  # タグを生成するブランチorコミット
-          github-token: "${{ secrets.PAT_GITHUB }}"
-          files: |
-            if ${{ github.event.inputs.mod_loader_fabric == 'true' }}:
-              fabric/build/libs/!(*-@(dev|sources|javadoc)).jar
-              fabric/build/libs/*-@(sources).jar
-            if ${{ github.event.inputs.mod_loader_forge == 'true' }}:
-              forge/build/libs/!(*-@(dev|sources|javadoc)).jar
-              forge/build/libs/*-@(sources).jar
-          name: "${{ env.NAME }}-${{ env.MC_VERSION }}(MultiLoader)-${{ env.RELEASE_VERSION }}"
-          changelog: "${{ steps.changelog.outputs.CHANGELOG }}"
-          version: "${{ env.RELEASE_VERSION }}"
-          version-type: "release"
-          retry-attempts: 2
-
-      - name: Publish to Curseforge(Fabric)
-        uses: Kir-Antipov/mc-publish@v3.3
-        if: ${{ contains(github.event.inputs.mod_platform, 'CurseForge') && github.event.inputs.mod_loader_fabric == 'true' }}
-        with:
-          curseforge-id: "${{ env.CURSEFORGE_ID }}"
-          curseforge-token: "${{ secrets.CURSEFORGE_TOKEN }}"
-          files: |
-            fabric/build/libs/!(*-@(dev|sources|javadoc|shadow)).jar
-            fabric/build/libs/*-@(sources).jar
-          curseforge-dependencies: "${{ env.CURSEFORGE_DEPENDENCIES }}"
-          name: "${{ env.NAME }}-${{ env.MC_VERSION }}(Fabric)-${{ env.RELEASE_VERSION }}"
-          changelog: "${{ steps.changelog.outputs.CHANGELOG }}"
-          version: "${{ env.RELEASE_VERSION }}"
-          version-type: "release"
-          loaders: "fabric"
-          game-versions: "${{ env.MC_VERSION }}"
-          java: "${{ startsWith(env.MC_VERSION, '1.16.') && '16\n17\n18' || (startsWith(env.MC_VERSION, '1.17.') || startsWith(env.MC_VERSION, '1.18.') || startsWith(env.MC_VERSION, '1.19.') || startsWith(env.MC_VERSION, '1.20.')) && '17\n18' || '8' }}"
-          retry-attempts: 2
-
-      - name: Publish to Curseforge(Forge)
-        uses: Kir-Antipov/mc-publish@v3.3
-        if: ${{ contains(github.event.inputs.mod_platform, 'CurseForge') && github.event.inputs.mod_loader_forge == 'true' }}
-        with:
-          curseforge-id: "${{ env.CURSEFORGE_ID }}"
-          curseforge-token: "${{ secrets.CURSEFORGE_TOKEN }}"
-          files: |
-            forge/build/libs/!(*-@(dev|sources|javadoc|shadow)).jar
-            forge/build/libs/*-@(sources).jar
-          curseforge-dependencies: "${{ env.CURSEFORGE_DEPENDENCIES }}"
-          name: "${{ env.NAME }}-${{ env.MC_VERSION }}(Forge)-${{ env.RELEASE_VERSION }}"
-          changelog: "${{ steps.changelog.outputs.CHANGELOG }}"
-          version: "${{ env.RELEASE_VERSION }}"
-          version-type: "release"
-          loaders: "forge"
-          game-versions: "${{ env.MC_VERSION }}"
-          java: "${{ startsWith(env.MC_VERSION, '1.16.') && '16\n17\n18' || (startsWith(env.MC_VERSION, '1.17.') || startsWith(env.MC_VERSION, '1.18.') || startsWith(env.MC_VERSION, '1.19.') || startsWith(env.MC_VERSION, '1.20.')) && '17\n18' || '8' }}"
-          retry-attempts: 2
-
-      - name: Publish to Modrinth(Fabric)
-        uses: Kir-Antipov/mc-publish@v3.3
-        if: ${{ contains(github.event.inputs.mod_platform, 'Modrinth') && github.event.inputs.mod_loader_fabric == 'true' }}
-        with:
-          modrinth-id: "${{ env.MODRINTH_ID }}"
-          modrinth-token: "${{ secrets.MODRINTH_TOKEN }}"
-          modrinth-dependencies: "${{ env.MODRINTH_DEPENDENCIES }}"
-          files: |
-            fabric/build/libs/!(*-@(dev|sources|javadoc|shadow)).jar
-            fabric/build/libs/*-@(sources).jar
-          name: "${{ env.NAME }}-${{ env.MC_VERSION }}(Fabric)-${{ env.RELEASE_VERSION }}"
-          changelog: "${{ steps.changelog.outputs.CHANGELOG }}"
-          version: "${{ env.RELEASE_VERSION }}"
-          version-type: "release"
-          loaders: "fabric"
-          game-versions: "${{ env.MC_VERSION }}"
-          java: "${{ startsWith(env.MC_VERSION, '1.16.') && '16\n17\n18' || (startsWith(env.MC_VERSION, '1.17.') || startsWith(env.MC_VERSION, '1.18.') || startsWith(env.MC_VERSION, '1.19.') || startsWith(env.MC_VERSION, '1.20.')) && '17\n18' || '8' }}"
-          retry-attempts: 2
-
-      - name: Publish to Modrinth(Forge)
-        uses: Kir-Antipov/mc-publish@v3.3
-        if: ${{ contains(github.event.inputs.mod_platform, 'Modrinth') && github.event.inputs.mod_loader_forge == 'true' }}
-        with:
-          modrinth-id: "${{ env.MODRINTH_ID }}"
-          modrinth-token: "${{ secrets.MODRINTH_TOKEN }}"
-          modrinth-dependencies: "${{ env.MODRINTH_DEPENDENCIES }}"
-          files: |
-            forge/build/libs/!(*-@(dev|sources|javadoc|shadow)).jar
-            forge/build/libs/*-@(sources).jar
-          name: "${{ env.NAME }}-${{ env.MC_VERSION }}(Forge)-${{ env.RELEASE_VERSION }}"
-          changelog: "${{ steps.changelog.outputs.CHANGELOG }}"
-          version: "${{ env.RELEASE_VERSION }}"
-          version-type: "release"
-          loaders: "forge"
-          game-versions: "${{ env.MC_VERSION }}"
-          java: "${{ startsWith(env.MC_VERSION, '1.16.') && '16\n17\n18' || (startsWith(env.MC_VERSION, '1.17.') || startsWith(env.MC_VERSION, '1.18.') || startsWith(env.MC_VERSION, '1.19.') || startsWith(env.MC_VERSION, '1.20.')) && '17\n18' || '8' }}"
-          retry-attempts: 2
+  publish:
+    uses: ./.github/workflows/publish_core.yml
+    with:
+      multiloader: true
+      mod_platform: ${{ inputs.mod_platform }}
+      commitish: ${{ inputs.commitish }}
+      java-versions: ${{ inputs.java-versions }}
+      distribution: ${{ inputs.distribution }}
+      runtime-java: ${{ inputs.runtime-java }}
+      jar-pattern: ${{ inputs.jar-pattern }}
+      dry-run: ${{ inputs.dry-run }}
+      allow-existing-tag: ${{ inputs.allow-existing-tag }}
+      mod_loader_fabric: ${{ inputs.mod_loader_fabric }}
+      mod_loader_forge: ${{ inputs.mod_loader_forge }}
+    secrets:
+      PAT_GITHUB: ${{ secrets.PAT_GITHUB }}
+      CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+      MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}

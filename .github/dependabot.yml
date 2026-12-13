@@ -1,0 +1,16 @@
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+
+    directories:
+      - /
+      - /.github/actions/build_setup
+
+    schedule:
+      interval: monthly
+
+    open-pull-requests-limit: 10
+
+    commit-message:
+      prefix: "ci"

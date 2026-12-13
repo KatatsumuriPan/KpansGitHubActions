@@ -1,39 +1,47 @@
-# Add labels when PR opened.
 name: PR_Labeler
 
 on:
   workflow_call:
     inputs:
       pr_number:
-        type: string
         description: 'Pull Request Number'
-        default: ''
-      branch_name:
         type: string
+        required: true
+      branch_name:
         description: 'Base Branch Name'
-        default: ''
+        type: string
+        required: true
 
 jobs:
-  build:
+  label:
     runs-on: ubuntu-latest
-    if: github.event.action == 'opened'
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
     env:
-      GH_TOKEN: "${{ github.token }}"
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      BRANCH_NAME: ${{ inputs.branch_name }}
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Label PRs
+      - name: Label pull request
+        shell: bash
         run: |
-          mc_version=$(echo "${{ inputs.branch_name }}" | sed "s/\/.*//")
-          mod_loader=$(echo "${{ inputs.branch_name }}" | sed "s/.*\///")
-          echo $mc_version
-          echo $mod_loader
-          gh pr edit "${{ inputs.pr_number }}" --add-label $mc_version
-          if [[ "${mod_loader}" != "multiloader" ]]; then
-            echo 'Expected branch name is "multiloader", actuial: ${mod_loader}'
-            exit 1
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo '::error::Invalid PR number'; exit 1
           fi
-
+          if [[ ! "$BRANCH_NAME" =~ ^([0-9]+(\.[0-9]+)+)/([a-zA-Z0-9_]+)(-[a-zA-Z0-9._-]+)?$ ]]; then
+            echo "No version/loader labels for branch: $BRANCH_NAME"; exit 0
+          fi
+          # Capture groups:
+          # [1]: Minecraft version (e.g. 1.12.2)
+          # [2]: Last numeric version segment (unused)
+          # [3]: Mod loader (e.g. forge)
+          # [4]: Optional branch suffix (e.g. -dev)
+          mc_version="${BASH_REMATCH[1]}"
+          mod_loader="${BASH_REMATCH[3]}"
+          if [[ "$mod_loader" != multiloader ]]; then
+            echo '::error::Expected a multiloader branch'; exit 1
+          fi
+          gh pr edit "$PR_NUMBER" --add-label "$mc_version"

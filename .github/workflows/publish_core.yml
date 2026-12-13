@@ -1,0 +1,633 @@
+name: Publish Core
+
+on:
+  workflow_call:
+    inputs:
+      mod_platform:
+        description: Distribution platforms to publish to, joined with and.
+        type: string
+        default: 'CurseForge and Modrinth and Github'
+      commitish:
+        description: Git commit SHA, branch, or tag to build. Empty uses the workflow run commit on the selected branch.
+        type: string
+        default: ''
+      java-versions:
+        description: JDK versions to install, one per line. The last version runs Gradle.
+        type: string
+        default: |
+          8
+          17
+      distribution:
+        description: JDK distribution supported by actions/setup-java.
+        type: string
+        default: zulu
+      runtime-java:
+        description: Java compatibility metadata for the published mod (not the build JVM)
+        type: string
+        default: ''
+      jar-pattern:
+        description: Python fnmatch basename glob for the primary JAR; exactly one match per loader is required. Explicit patterns may select shaded production JARs.
+        type: string
+        default: '*.jar'
+      dry-run:
+        description: Build and validate without publishing
+        type: boolean
+        default: false
+      allow-existing-tag:
+        description: Allow a GitHub tag that already points to the built commit
+        type: boolean
+        default: false
+      mod_loader_fabric:
+        description: Whether to build and publish the Fabric module (true or false).
+        type: string
+        default: 'true'
+      mod_loader_forge:
+        description: Whether to build and publish the Forge module (true or false).
+        type: string
+        default: 'true'
+      multiloader:
+        description: Whether to build separate Fabric and Forge modules.
+        type: boolean
+        default: false
+    secrets:
+      PAT_GITHUB:
+        description: Optional GitHub token for release publication. Defaults to the workflow token.
+        required: false
+      CURSEFORGE_TOKEN:
+        description: API token required when publishing to CurseForge.
+        required: false
+      MODRINTH_TOKEN:
+        description: API token required when publishing to Modrinth.
+        required: false
+
+# A release must not be cancelled halfway through external uploads.
+concurrency:
+  group: kpans-publish-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.prepare.outputs.commit }}
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+    env:
+      BRANCH_NAME: ${{ github.ref_name }}
+      MULTILOADER: ${{ inputs.multiloader }}
+      WANT_FABRIC: ${{ inputs.mod_loader_fabric }}
+      WANT_FORGE: ${{ inputs.mod_loader_forge }}
+      PLATFORMS: ${{ inputs.mod_platform }}
+      RUNTIME_JAVA: ${{ inputs.runtime-java }}
+      JAR_PATTERN: ${{ inputs.jar-pattern }}
+      DRY_RUN: ${{ inputs.dry-run }}
+    steps:
+      - name: Checkout target revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commitish || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release metadata
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RELEASE_COMMIT="$(git rev-parse HEAD)"
+          echo "commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+          if ! git merge-base --is-ancestor "$RELEASE_COMMIT" "refs/remotes/origin/$BRANCH_NAME"; then
+            echo '::error::Selected commit must belong to the selected release branch.'
+            exit 1
+          fi
+          yq -o=json '.' publish_env.yml > "$RUNNER_TEMP/kpans-config.json"
+          python3 - <<'PYCODE'
+          import json, os, re, sys
+          from pathlib import Path
+
+          def fail(message):
+              sys.exit(message)
+
+          def required_text(value, label):
+              if value is None or isinstance(value, (dict, list, bool)) or not str(value).strip():
+                  fail(f'Missing or invalid {label}')
+              value = str(value).strip()
+              if '\n' in value or '\r' in value:
+                  fail(f'Invalid multiline value: {label}')
+              return value
+
+          def dependencies(value):
+              if value is None:
+                  return ''
+              if isinstance(value, list):
+                  return '\n'.join(required_text(x, 'dependency') for x in value)
+              if not isinstance(value, str):
+                  fail('Dependencies must be a string or a list')
+              return '\n'.join(line.strip() for line in value.splitlines() if line.strip())
+
+          e = os.environ
+          branch = re.fullmatch(r'(\d+(?:\.\d+)+)/(forge|fabric|neoforge|quilt|multiloader)(?:-[A-Za-z0-9._-]+)?', e['BRANCH_NAME'])
+          if not branch:
+              fail('Expected a branch such as 1.12.2/forge or 1.20.1/multiloader-dev')
+          mc, loader = branch.groups()
+          multi = e['MULTILOADER'] == 'true'
+          if multi != (loader == 'multiloader'):
+              fail('Workflow type does not match branch loader')
+          if multi:
+              if any(e[k] not in ('true', 'false') for k in ('WANT_FABRIC', 'WANT_FORGE')):
+                  fail('Loader flags must be true or false')
+              selected = [k for k in ('fabric', 'forge') if e['WANT_' + k.upper()] == 'true']
+          else:
+              selected = [loader]
+          if not selected:
+              fail('Select at least one loader')
+
+          platforms = [p.strip().lower() for p in re.split(r'\s+and\s+', e['PLATFORMS'], flags=re.I)]
+          if not platforms or set(platforms) - {'github', 'curseforge', 'modrinth'} or len(set(platforms)) != len(platforms):
+              fail('Invalid mod_platform selection')
+
+          config = json.loads((Path(e['RUNNER_TEMP']) / 'kpans-config.json').read_text(encoding='utf-8'))
+          if not isinstance(config, dict):
+              fail('publish_env.yml must be a YAML mapping')
+          name = required_text(config.get('NAME'), 'NAME')
+          cf_id = required_text(config.get('CURSEFORGE_ID'), 'CURSEFORGE_ID') if 'curseforge' in platforms else ''
+          mr_id = required_text(config.get('MODRINTH_ID'), 'MODRINTH_ID') if 'modrinth' in platforms else ''
+          if cf_id and not cf_id.isdigit():
+              fail('CURSEFORGE_ID must be numeric')
+
+          # Shared defaults; destination-specific settings override the entire list.
+          # All non-main classifiers are optional for each selected loader.
+          supported_kinds = ('main', 'sources', 'api', 'dev', 'javadoc')
+
+          def file_policy(key, value):
+              if isinstance(value, str):
+                  kinds = [line.strip() for line in value.splitlines() if line.strip()]
+              elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+                  kinds = [item.strip() for item in value]
+              else:
+                  fail(f'{key} must be a multiline string or list of JAR types')
+              if len(set(kinds)) != len(kinds) or set(kinds) - set(supported_kinds):
+                  fail(f'{key}: duplicate or unknown JAR type: {kinds}; allowed: {supported_kinds}')
+              if 'main' not in kinds:
+                  fail(f'{key}: main is required')
+              # mc-publish needs the primary file first, regardless of input order.
+              return ['main'] + [kind for kind in kinds if kind != 'main']
+
+          shared_files = file_policy('FILES', config['FILES']) if 'FILES' in config else ['main', 'sources']
+          policies = {}
+          for platform in ('curseforge', 'modrinth'):
+              key = platform.upper() + '_FILES'
+              policies[platform] = file_policy(key, config[key]) if key in config else shared_files.copy()
+
+          # Preserve line breaks and extract only the first level-3 changelog section.
+          lines = Path('CHANGELOG.md').read_text(encoding='utf-8-sig').splitlines()
+          heading_indices = [i for i, line in enumerate(lines) if re.match(r'^###\s+', line)]
+          if not heading_indices:
+              fail('CHANGELOG.md has no level-3 release section')
+          start = heading_indices[0]
+          end = heading_indices[1] if len(heading_indices) > 1 else len(lines)
+          heading = lines[start].removeprefix('###').strip()
+          heading_tag = re.match(r'^\[([^\]]+)\]', heading)
+          heading_tag = heading_tag.group(1) if heading_tag else re.split(r'\s+-\s+', heading, maxsplit=1)[0].strip()
+          body = '\n'.join(lines[start+1:end]).strip()
+          if not body:
+              fail('Latest changelog section is empty')
+
+          # Old MultiLoader projects use CHANGELOG as the authoritative version source.
+          # Single-loader supports old modVersion and new mod_version.
+          if multi:
+              prefix = mc + '-multiloader-'
+              old_prefix = e['BRANCH_NAME'].replace('/', '-', 1) + '-'
+              if heading_tag.startswith(old_prefix):
+                  version = heading_tag[len(old_prefix):]
+              elif heading_tag.startswith(prefix):
+                  version = heading_tag[len(prefix):]
+              else:
+                  fail('Latest MultiLoader changelog heading does not match the branch')
+              tag = heading_tag
+          else:
+              versions = {}
+              for line in Path('gradle.properties').read_text(encoding='utf-8-sig').splitlines():
+                  match = re.match(r'^\s*(mod_version|modVersion)\s*=\s*(.*?)\s*$', line)
+                  if match:
+                      key, value = match.groups()
+                      # Java properties has no inline comment syntax; keep literal values.
+                      if key in versions and versions[key] != value:
+                          fail(f'Conflicting duplicate property: {key}')
+                      versions[key] = value
+              if not versions or len(set(versions.values())) != 1:
+                  fail('Missing or conflicting mod_version/modVersion in gradle.properties')
+              version = next(iter(versions.values()))
+              tag = f'{mc}-{loader}-{version}'
+              if heading_tag not in (tag, f'{mc}-{version}'):
+                  fail(f'Latest changelog heading does not match release {tag}')
+          if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', version):
+              fail('Invalid release version')
+
+          runtime = e['RUNTIME_JAVA'].strip()
+          if not runtime:
+              parts = tuple(map(int, mc.split('.')))
+              if parts[0] != 1 or len(parts) not in (2, 3):
+                  fail('Specify runtime-java for this Minecraft version')
+              minor = parts[1]
+              patch = parts[2] if len(parts) == 3 else 0
+              if minor <= 16:
+                  runtime = '8'
+              elif minor == 17:
+                  runtime = '16'
+              elif minor <= 19 or (minor == 20 and patch <= 4):
+                  runtime = '17'
+              else:
+                  runtime = '21'
+          else:
+              runtime = '\n'.join(x.strip() for x in runtime.splitlines() if x.strip())
+          if not all(re.fullmatch(r'\d+', x) for x in runtime.splitlines()):
+              fail('runtime-java must contain Java major versions, one per line')
+
+          meta = dict(name=name, mc=mc, loader=loader, selected=selected, platforms=platforms,
+                      version=version, tag=tag, commit=e['RELEASE_COMMIT'], runtime=runtime,
+                      changelog="## What's Changed\n\n" + body,
+                      cf_id=cf_id, mr_id=mr_id, cf_deps=dependencies(config.get('CURSEFORGE_DEPENDENCIES')),
+                      mr_deps=dependencies(config.get('MODRINTH_DEPENDENCIES')), file_policies=policies)
+          Path(e['RUNNER_TEMP'], 'kpans-release.json').write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+          for key, value in [('fabric', 'fabric' in selected), ('forge', 'forge' in selected)]:
+              with open(e['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+                  out.write(f'{key}={str(value).lower()}\n')
+          print(f'Release: {tag}; commit: {meta["commit"]}; loaders: {", ".join(selected)}; destinations: {", ".join(platforms)}')
+          PYCODE
+
+      - name: Setup build environment
+        uses: KatatsumuriPan/KpansGitHubActions/.github/actions/build_setup@main
+        with:
+          java-versions: ${{ inputs.java-versions }}
+          distribution: ${{ inputs.distribution }}
+
+      - name: Build single-loader project
+        if: ${{ !inputs.multiloader }}
+        run: ./gradlew clean build --build-cache --stacktrace
+
+      - name: Build selected MultiLoader projects
+        if: ${{ inputs.multiloader }}
+        env:
+          BUILD_FABRIC: ${{ steps.prepare.outputs.fabric }}
+          BUILD_FORGE: ${{ steps.prepare.outputs.forge }}
+        shell: bash
+        run: |
+          clean_tasks=()
+          build_tasks=()
+          if [[ "$BUILD_FABRIC" == true ]]; then clean_tasks+=(fabric:clean); build_tasks+=(fabric:build); fi
+          if [[ "$BUILD_FORGE" == true ]]; then clean_tasks+=(forge:clean); build_tasks+=(forge:build); fi
+          ./gradlew "${clean_tasks[@]}" "${build_tasks[@]}" --build-cache --stacktrace
+
+      - name: Validate and stage release JARs
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import fnmatch, json, os, shutil, sys, zipfile
+          from pathlib import Path
+
+          # Recognize conventional classifier suffixes. Other production layouts
+          # can be selected explicitly via the jar-pattern workflow input.
+          CLASSIFIERS = {
+              'sources': ('-sources', '-source'),
+              'api': ('-api',),
+              'dev': ('-dev', '-dev-shadow', '-dev-all'),
+              'javadoc': ('-javadoc', '-javadocs'),
+              'other': ('-shadow', '-all', '-slim', '-test', '-tests', '-common', '-unmapped', '-unremapped'),
+          }
+          KINDS = ('main', 'sources', 'api', 'dev', 'javadoc', 'other')
+
+
+          def classify(path):
+              for kind, suffixes in CLASSIFIERS.items():
+                  if path.stem.lower().endswith(suffixes):
+                      return kind
+              return 'main-candidate'
+
+
+          def selected_kinds(platform, policies):
+              return KINDS if platform == 'github' else policies[platform]
+
+
+          e = os.environ
+          meta = json.loads(Path(e['RUNNER_TEMP'], 'kpans-release.json').read_text(encoding='utf-8'))
+          root = Path('release-staging')
+          if root.exists() or root.is_symlink():
+              sys.exit('release-staging already exists; refusing to overwrite it')
+          root.mkdir()
+          seen = set()
+          inventory = {}
+          for loader in meta['selected']:
+              source = (Path(loader) if e['MULTILOADER'] == 'true' else Path('.')) / 'build/libs'
+              candidates = sorted(p for p in source.glob('*.jar') if p.is_file())
+              classified = {p: classify(p) for p in candidates}
+              pattern = e['JAR_PATTERN']
+              eligible = {'main-candidate'} if pattern == '*.jar' else {'main-candidate', 'other'}
+              primary = [p for p, kind in classified.items()
+                         if kind in eligible and fnmatch.fnmatchcase(p.name, pattern)]
+              if len(primary) != 1:
+                  sys.exit(f'{loader}: expected exactly one primary JAR for {pattern!r}; found {primary}; all JARs: {candidates}')
+
+              # Stage every JAR, not only the files selected for CurseForge/Modrinth.
+              # A non-primary unclassified JAR is retained as other for GitHub.
+              inventory[loader] = {kind: [] for kind in KINDS}
+              for p, kind in classified.items():
+                  if p == primary[0]:
+                      kind = 'main'
+                  elif kind == 'main-candidate':
+                      kind = 'other'
+                  if p.is_symlink() or p.name.startswith('.') or any(c in p.name for c in '\r\n'):
+                      sys.exit(f'Unsupported JAR path: {p!s}')
+                  if p.name in seen:
+                      sys.exit(f'Duplicate release asset filename across loaders: {p.name}')
+                  if not zipfile.is_zipfile(p):
+                      sys.exit(f'Invalid JAR: {p}')
+                  seen.add(p.name)
+                  target = root / loader / kind / p.name
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(p, target)
+                  inventory[loader][kind].append(p.name)
+
+          # Save the resolved file inventory and policies with the exact build output.
+          # Both real publication and dry runs use the same plan.
+          meta['jar_inventory'] = inventory
+          (root / 'manifest.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
+
+          labels = {'github': 'GitHub Releases', 'curseforge': 'CurseForge', 'modrinth': 'Modrinth'}
+          summary = ['## Release artifacts', '']
+          for platform in meta['platforms']:
+              print(f'[{labels[platform]}]')
+              summary.extend([f'### {labels[platform]}', ''])
+              for loader in meta['selected']:
+                  print(f'  {loader}:')
+                  summary.append(f'- **{loader}**')
+                  for kind in selected_kinds(platform, meta['file_policies']):
+                      names = inventory[loader][kind]
+                      if not names and platform != 'github':
+                          print(f'    {kind.upper():8} (not generated; skipped)')
+                          summary.append(f'  - {kind}: not generated (skipped)')
+                      for name in names:
+                          print(f'    {kind.upper():8} {name}')
+                          # HTML-escape Markdown-sensitive characters for the summary.
+                          from html import escape
+                          summary.append(f'  - {kind}: {escape(name)}')
+              summary.append('')
+          if e['DRY_RUN'] == 'true':
+              print('Dry run enabled. No files will be published to distribution platforms.')
+              summary.append('Dry run: no publication to distribution platforms.')
+          with open(e['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              out.write('\n'.join(summary) + '\n')
+          PYCODE
+
+      - name: Upload validated release bundle
+        id: bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-staging/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Inherit the caller's permissions. With a PAT, contents: read is enough.
+    # Without a PAT, the caller must grant contents: write for GitHub Releases.
+    steps:
+      - name: Checkout the built commit (for tag verification)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download validated release bundle
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: release-staging
+          merge-multiple: true
+
+      - name: Load verified release metadata
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, sys, uuid
+          from pathlib import Path
+          root = Path('release-staging')
+          m = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+          if m['commit'] != os.environ['EXPECTED_COMMIT']:
+              sys.exit('Artifact commit does not match the build commit')
+          labels = {'forge': 'Forge', 'fabric': 'Fabric', 'neoforge': 'NeoForge', 'quilt': 'Quilt', 'multiloader': 'MultiLoader'}
+          values = {
+              'RELEASE_VERSION': m['version'], 'TAG_NAME': m['tag'], 'RELEASE_COMMIT': m['commit'],
+              'MC_VERSION': m['mc'], 'RUNTIME_JAVA': m['runtime'], 'CHANGELOG': m['changelog'],
+              'CURSEFORGE_ID': m['cf_id'], 'MODRINTH_ID': m['mr_id'],
+              'CURSEFORGE_DEPENDENCIES': m['cf_deps'], 'MODRINTH_DEPENDENCIES': m['mr_deps'],
+              'PUBLISH_GITHUB': str('github' in m['platforms']).lower(),
+              'PUBLISH_CURSEFORGE': str('curseforge' in m['platforms']).lower(),
+              'PUBLISH_MODRINTH': str('modrinth' in m['platforms']).lower(),
+              'RELEASE_NAME': f"{m['name']}-{m['mc']}({labels[m['loader']]})-{m['version']}",
+          }
+          # Use fixed directory globs, never user-supplied filenames as glob syntax.
+          # In each call the first glob matches exactly one primary JAR.
+          kinds = ('main', 'sources', 'api', 'dev', 'javadoc', 'other')
+          expected = set()
+          github_main, github_extra = [], []
+          for loader in m['selected']:
+              inventory = m['jar_inventory'][loader]
+              if set(inventory) != set(kinds) or len(inventory['main']) != 1:
+                  sys.exit(f'Invalid JAR inventory for {loader}')
+              paths = {}
+              for kind in kinds:
+                  directory = root / loader / kind
+                  actual = sorted(p.name for p in directory.glob('*.jar') if p.is_file())
+                  if actual != sorted(inventory[kind]):
+                      sys.exit(f'Artifact inventory mismatch: {loader}/{kind}')
+                  expected.update(directory / name for name in actual)
+                  if actual:
+                      paths[kind] = f'{directory}/*.jar'
+              github_main.append(paths['main'])
+              github_extra.extend(paths[kind] for kind in kinds[1:] if kind in paths)
+
+              values[loader.upper() + '_NAME'] = f"{m['name']}-{m['mc']}({labels[loader]})-{m['version']}"
+              for platform in ('curseforge', 'modrinth'):
+                  if platform not in m['platforms']:
+                      continue
+                  policy = m['file_policies'][platform]
+                  if not policy or policy[0] != 'main' or set(policy) - set(kinds[:-1]):
+                      sys.exit(f'Invalid file policy for {platform}')
+                  files = '\n'.join(paths[kind] for kind in policy if kind in paths)
+                  values[f'{platform.upper()}_{loader.upper()}_FILES'] = files
+                  if m['loader'] != 'multiloader':
+                      values[f'{platform.upper()}_SINGLE_FILES'] = files
+              if m['loader'] != 'multiloader':
+                  values['SINGLE_LOADER'] = loader
+
+          actual_jars = {p for p in root.rglob('*.jar') if p.is_file()}
+          if actual_jars != expected:
+              sys.exit('Unexpected JARs in downloaded release bundle')
+          values['GITHUB_FILES'] = '\n'.join(github_main + github_extra)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as out:
+              for key, value in values.items():
+                  delimiter = uuid.uuid4().hex
+                  out.write(f'{key}<<{delimiter}\n{value}\n{delimiter}\n')
+          PYCODE
+
+      - name: Validate publishing credentials and tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PAT_GITHUB || github.token }}
+          CF_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+          MR_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          ALLOW_EXISTING_TAG: ${{ inputs.allow-existing-tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH_CURSEFORGE" == true && -z "$CF_TOKEN" ]]; then
+            echo '::error::Missing CURSEFORGE_TOKEN'; exit 1
+          fi
+          if [[ "$PUBLISH_MODRINTH" == true && -z "$MR_TOKEN" ]]; then
+            echo '::error::Missing MODRINTH_TOKEN'; exit 1
+          fi
+          if [[ "$PUBLISH_GITHUB" == true ]]; then
+            if [[ -z "$GH_TOKEN" ]]; then
+              echo '::error::Missing GitHub release token'; exit 1
+            fi
+            git check-ref-format "refs/tags/$TAG_NAME"
+            if git show-ref --verify --quiet "refs/tags/$TAG_NAME"; then
+              existing="$(git rev-parse "refs/tags/$TAG_NAME^{commit}")"
+              if [[ "$existing" != "$RELEASE_COMMIT" || "$ALLOW_EXISTING_TAG" != true ]]; then
+                echo '::error::Tag already exists; refusing to publish.'; exit 1
+              fi
+            fi
+          fi
+
+      - name: Publish GitHub Release
+        if: env.PUBLISH_GITHUB == 'true'
+        uses: Kira-NT/mc-publish@v3.3.2
+        with:
+          github-token: ${{ secrets.PAT_GITHUB || github.token }}
+          github-tag: ${{ env.TAG_NAME }}
+          github-commitish: ${{ env.RELEASE_COMMIT }}
+          github-generate-changelog: false
+          files: ${{ env.GITHUB_FILES }}
+          name: ${{ env.RELEASE_NAME }}
+          changelog: ${{ env.CHANGELOG }}
+          version: ${{ env.RELEASE_VERSION }}
+          version-type: release
+          retry-attempts: 2
+
+      - name: Publish CurseForge (single)
+        if: ${{ env.PUBLISH_CURSEFORGE == 'true' && !inputs.multiloader }}
+        uses: Kira-NT/mc-publish@v3.3.2
+        with:
+          curseforge-id: ${{ env.CURSEFORGE_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          curseforge-dependencies: ${{ env.CURSEFORGE_DEPENDENCIES }}
+          files: ${{ env.CURSEFORGE_SINGLE_FILES }}
+          name: ${{ env.RELEASE_NAME }}
+          changelog: ${{ env.CHANGELOG }}
+          version: ${{ env.RELEASE_VERSION }}
+          version-type: release
+          loaders: ${{ env.SINGLE_LOADER }}
+          game-versions: ${{ env.MC_VERSION }}
+          game-version-filter: none
+          java: ${{ env.RUNTIME_JAVA }}
+          retry-attempts: 2
+
+      - name: Publish CurseForge (fabric)
+        if: ${{ env.PUBLISH_CURSEFORGE == 'true' && inputs.multiloader && env.CURSEFORGE_FABRIC_FILES != '' }}
+        uses: Kira-NT/mc-publish@v3.3.2
+        with:
+          curseforge-id: ${{ env.CURSEFORGE_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          curseforge-dependencies: ${{ env.CURSEFORGE_DEPENDENCIES }}
+          files: ${{ env.CURSEFORGE_FABRIC_FILES }}
+          name: ${{ env.FABRIC_NAME }}
+          changelog: ${{ env.CHANGELOG }}
+          version: ${{ env.RELEASE_VERSION }}
+          version-type: release
+          loaders: fabric
+          game-versions: ${{ env.MC_VERSION }}
+          game-version-filter: none
+          java: ${{ env.RUNTIME_JAVA }}
+          retry-attempts: 2
+
+      - name: Publish CurseForge (forge)
+        if: ${{ env.PUBLISH_CURSEFORGE == 'true' && inputs.multiloader && env.CURSEFORGE_FORGE_FILES != '' }}
+        uses: Kira-NT/mc-publish@v3.3.2
+        with:
+          curseforge-id: ${{ env.CURSEFORGE_ID }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          curseforge-dependencies: ${{ env.CURSEFORGE_DEPENDENCIES }}
+          files: ${{ env.CURSEFORGE_FORGE_FILES }}
+          name: ${{ env.FORGE_NAME }}
+          changelog: ${{ env.CHANGELOG }}
+          version: ${{ env.RELEASE_VERSION }}
+          version-type: release
+          loaders: forge
+          game-versions: ${{ env.MC_VERSION }}
+          game-version-filter: none
+          java: ${{ env.RUNTIME_JAVA }}
+          retry-attempts: 2
+
+      - name: Publish Modrinth (single)
+        if: ${{ env.PUBLISH_MODRINTH == 'true' && !inputs.multiloader }}
+        uses: Kira-NT/mc-publish@v3.3.2
+        with:
+          modrinth-id: ${{ env.MODRINTH_ID }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          modrinth-dependencies: ${{ env.MODRINTH_DEPENDENCIES }}
+          files: ${{ env.MODRINTH_SINGLE_FILES }}
+          name: ${{ env.RELEASE_NAME }}
+          changelog: ${{ env.CHANGELOG }}
+          version: ${{ env.RELEASE_VERSION }}
+          version-type: release
+          loaders: ${{ env.SINGLE_LOADER }}
+          game-versions: ${{ env.MC_VERSION }}
+          game-version-filter: none
+          java: ${{ env.RUNTIME_JAVA }}
+          retry-attempts: 2
+
+      - name: Publish Modrinth (fabric)
+        if: ${{ env.PUBLISH_MODRINTH == 'true' && inputs.multiloader && env.MODRINTH_FABRIC_FILES != '' }}
+        uses: Kira-NT/mc-publish@v3.3.2
+        with:
+          modrinth-id: ${{ env.MODRINTH_ID }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          modrinth-dependencies: ${{ env.MODRINTH_DEPENDENCIES }}
+          files: ${{ env.MODRINTH_FABRIC_FILES }}
+          name: ${{ env.FABRIC_NAME }}
+          changelog: ${{ env.CHANGELOG }}
+          version: ${{ env.RELEASE_VERSION }}
+          version-type: release
+          loaders: fabric
+          game-versions: ${{ env.MC_VERSION }}
+          game-version-filter: none
+          java: ${{ env.RUNTIME_JAVA }}
+          retry-attempts: 2
+
+      - name: Publish Modrinth (forge)
+        if: ${{ env.PUBLISH_MODRINTH == 'true' && inputs.multiloader && env.MODRINTH_FORGE_FILES != '' }}
+        uses: Kira-NT/mc-publish@v3.3.2
+        with:
+          modrinth-id: ${{ env.MODRINTH_ID }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          modrinth-dependencies: ${{ env.MODRINTH_DEPENDENCIES }}
+          files: ${{ env.MODRINTH_FORGE_FILES }}
+          name: ${{ env.FORGE_NAME }}
+          changelog: ${{ env.CHANGELOG }}
+          version: ${{ env.RELEASE_VERSION }}
+          version-type: release
+          loaders: forge
+          game-versions: ${{ env.MC_VERSION }}
+          game-version-filter: none
+          java: ${{ env.RUNTIME_JAVA }}
+          retry-attempts: 2
