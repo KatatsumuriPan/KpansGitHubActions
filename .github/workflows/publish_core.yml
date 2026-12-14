@@ -594,6 +594,7 @@ jobs:
           game-versions: ${{ env.MC_VERSION }}
           game-version-filter: none
           java: ${{ env.RUNTIME_JAVA }}
+          modrinth-unfeature-mode: 'none' # Disable automatic modification of older featured versions.
           retry-attempts: 2
 
       - name: Publish Modrinth (fabric)
@@ -612,6 +613,7 @@ jobs:
           game-versions: ${{ env.MC_VERSION }}
           game-version-filter: none
           java: ${{ env.RUNTIME_JAVA }}
+          modrinth-unfeature-mode: 'none' # Disable automatic modification of older featured versions.
           retry-attempts: 2
 
       - name: Publish Modrinth (forge)
@@ -630,4 +632,5 @@ jobs:
           game-versions: ${{ env.MC_VERSION }}
           game-version-filter: none
           java: ${{ env.RUNTIME_JAVA }}
+          modrinth-unfeature-mode: 'none' # Disable automatic modification of older featured versions.
           retry-attempts: 2
