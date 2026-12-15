@@ -181,8 +181,20 @@ jobs:
               key = platform.upper() + '_FILES'
               policies[platform] = file_policy(key, config[key]) if key in config else shared_files.copy()
 
+          # Find the changelog regardless of filename capitalization.
+          changelog_files = [
+              p for p in Path('.').iterdir()
+              if p.is_file() and p.name.lower() == 'changelog.md'
+          ]
+
+          if len(changelog_files) != 1:
+              fail('Expected exactly one changelog.md file (case-insensitive)')
+
+          changelog_path = changelog_files[0]
+          print(f'Using changelog: {changelog_path}')
+
           # Preserve line breaks and extract only the first level-3 changelog section.
-          lines = Path('CHANGELOG.md').read_text(encoding='utf-8-sig').splitlines()
+          lines = changelog_path.read_text(encoding='utf-8-sig').splitlines()
           heading_indices = [i for i, line in enumerate(lines) if re.match(r'^###\s+', line)]
           if not heading_indices:
               fail('CHANGELOG.md has no level-3 release section')
